@@ -1,8 +1,10 @@
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import numpy as np
 import pytest
+from rclpy.qos import ReliabilityPolicy
 
 from xr_media_ros.node import XrMediaNode
 
@@ -48,3 +50,97 @@ def test_existing_noncolliding_stream_ids_are_unchanged():
     assert XrMediaNode._topics(node, "video_input") == [
         ("front", "/camera/front"), ("rear", "/camera/rear"),
     ]
+
+
+@pytest.mark.parametrize("topic,compressed", [
+    ("/camera/color/image_rect_raw", False),
+    ("/camera/color/image_rect_raw/compressed", True),
+    ("/camera/color/image_rect_raw/vaapi_compress", True),
+    ("/camera/compressed_depth", False),
+])
+def test_compressed_topics_are_detected_by_name(topic, compressed):
+    assert XrMediaNode._is_compressed_topic(topic) is compressed
+
+
+def test_compressed_messages_go_to_the_sdk_decoder():
+    node = Mock()
+    node._conversion_errors = 0
+    data = array("B", b"\xff\xd8\xffjpeg")
+    message = SimpleNamespace(
+        data=data, header=SimpleNamespace(stamp=SimpleNamespace(sec=2, nanosec=5)),
+    )
+    node._server.push_compressed_frame.return_value = False
+    XrMediaNode._push_video(node, message, "cam", "Cam", True)
+    node._server.push_compressed_frame.assert_called_once_with(data, "cam", "Cam", 2_000_000_005)
+    assert node._conversion_errors == 1
+
+
+def test_unconvertible_raw_image_rejects_the_stream():
+    node = Mock()
+    node._conversion_errors = 0
+    XrMediaNode._push_video(node, SimpleNamespace(encoding="16UC1"), "cam", "Cam")
+    node._server.reject_video_stream.assert_called_once_with(
+        "cam", "unsupported ROS image encoding: 16UC1"
+    )
+    node._server.push_video_frame.assert_not_called()
+    assert node._conversion_errors == 1
+
+
+def _qos_node(publishers):
+    node = Mock()
+    node._video_qos.depth = 2
+    node.get_publishers_info_by_topic.side_effect = lambda topic: publishers
+    node._publishers_reliable = lambda topic: XrMediaNode._publishers_reliable(node, topic)
+    state = SimpleNamespace(topic="/cam", message_type=object, callback=None,
+                            reliable=False, forced_best_effort=False, subscription=None)
+    return node, state
+
+
+def _publisher(reliability):
+    return SimpleNamespace(qos_profile=SimpleNamespace(reliability=reliability))
+
+
+def _subscribed_reliability(node):
+    return node.create_subscription.call_args.args[3].reliability
+
+
+def test_video_input_matches_all_reliable_publishers():
+    publishers = [_publisher(ReliabilityPolicy.RELIABLE)]
+    node, state = _qos_node(publishers)
+    XrMediaNode._match_video_reliability(node, state)
+    assert _subscribed_reliability(node) == ReliabilityPolicy.RELIABLE
+
+    # Unchanged publishers keep the subscription.
+    XrMediaNode._match_video_reliability(node, state)
+    assert node.create_subscription.call_count == 1
+
+    # A Best Effort publisher joins: Reliable would not reach it.
+    publishers.append(_publisher(ReliabilityPolicy.BEST_EFFORT))
+    XrMediaNode._match_video_reliability(node, state)
+    node.destroy_subscription.assert_called_once()
+    assert _subscribed_reliability(node) == ReliabilityPolicy.BEST_EFFORT
+
+
+def test_video_input_without_publishers_starts_best_effort_and_is_kept():
+    publishers = []
+    node, state = _qos_node(publishers)
+    XrMediaNode._match_video_reliability(node, state)
+    assert _subscribed_reliability(node) == ReliabilityPolicy.BEST_EFFORT
+
+    publishers.append(_publisher(ReliabilityPolicy.RELIABLE))
+    XrMediaNode._match_video_reliability(node, state)
+    assert _subscribed_reliability(node) == ReliabilityPolicy.RELIABLE
+
+    publishers.clear()
+    XrMediaNode._match_video_reliability(node, state)
+    assert node.create_subscription.call_count == 2
+
+
+def test_forced_best_effort_topic_ignores_reliable_publishers():
+    node, state = _qos_node([_publisher(ReliabilityPolicy.RELIABLE)])
+    state.forced_best_effort = True
+    XrMediaNode._match_video_reliability(node, state)
+    XrMediaNode._match_video_reliability(node, state)
+    assert node.create_subscription.call_count == 1
+    assert _subscribed_reliability(node) == ReliabilityPolicy.BEST_EFFORT
+    node.get_publishers_info_by_topic.assert_not_called()

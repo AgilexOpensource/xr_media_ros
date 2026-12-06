@@ -7,7 +7,7 @@ import numpy as np
 from xr_media import VideoFrame
 
 
-def _stamp_ns(message) -> int:
+def stamp_ns(message) -> int:
     stamp = message.header.stamp
     return int(stamp.sec) * 1_000_000_000 + int(stamp.nanosec)
 
@@ -35,7 +35,7 @@ def image_to_frame(message) -> VideoFrame:
     else:
         image = np.ascontiguousarray(raw.reshape(message.height, message.width, channels))
         pixel_format = "bgr24" if encoding == "bgr8" else "rgb24"
-    return VideoFrame(image, message.width, message.height, pixel_format, _stamp_ns(message))
+    return VideoFrame(image, message.width, message.height, pixel_format, stamp_ns(message))
 
 
 def frame_to_image(frame: VideoFrame, message_type):

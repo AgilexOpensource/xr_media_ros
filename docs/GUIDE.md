@@ -76,6 +76,8 @@ Cameras and local video files need the SDK's OpenCV extra. Install with `python3
 | `server.port` | `9443` | TCP port, 1–65535 |
 | `server.max_clients` | `1` | Positive integer; the shipped YAML explicitly sets **2** |
 | `server.cert_path` / `server.key_path` | Empty strings | Empty uses `cert.pem` / `key.pem` in the user TLS directory (`xr_media --init-certs`); custom paths must be set together. The node exits if either file is missing |
+| `media.best_effort_topics` | Empty | Absolute `video_input` topics that always use Best Effort instead of matching their publishers, for example `[/camera/image_raw/compressed]` |
+| `media.video_timeout` | `2.0` | Seconds without frames before a ROS video input is shown as interrupted (SDK `video_stall_timeout`); `0` disables the check |
 
 Configuration is read at startup. The server listens on all interfaces and uses H.264 video.
 
@@ -83,8 +85,15 @@ Configuration is read at startup. The server listens on all interfaces and uses 
 
 | Media | ROS message | Format | QoS |
 |---|---|---|---|
-| Video | `sensor_msgs/Image` | `bgr8`, `rgb8`, `mono8` | Keep Last, depth 2, Best Effort, Volatile |
+| Video | `sensor_msgs/Image` | `bgr8`, `rgb8`, `mono8` | Keep Last, depth 2, Reliable or Best Effort (matched to publishers), Volatile |
+| Compressed video | `sensor_msgs/CompressedImage` | JPEG or PNG, decoded by the xr_media SDK | Keep Last, depth 2, Reliable or Best Effort (matched to publishers), Volatile |
 | Audio | `audio_common_msgs/AudioData` | 16 kHz mono little-endian signed 16-bit PCM, no WAV header | Keep Last, depth 10, Reliable, Volatile |
+
+A `video_input` topic whose last name segment is `compressed` or ends with `_compress` (for example `.../image_rect_raw/compressed` or `.../image_rect_raw/vaapi_compress`) is subscribed as `sensor_msgs/CompressedImage`; every other topic as `sensor_msgs/Image`. Compressed topics avoid moving raw frames through DDS, so prefer them when the camera already publishes one.
+
+Stall detection and input checks run in the xr_media SDK. A video input that sends nothing for `media.video_timeout` seconds shows "STREAM INTERRUPTED" and logs a warning; it recovers on the next frame. `Image` needs a supported encoding and `CompressedImage` a JPEG or PNG payload (depth codecs such as `compressedDepth` and RVL are refused). An unsupported stream logs one error, shows an error status and is ignored until it stops for `media.video_timeout` and restarts; its next frame is then checked again. This needs an xr_media SDK that provides `push_compressed_frame()`; the node exits with an error on older versions.
+
+Video inputs pick reliability like `ros2 topic echo`: Reliable when every publisher of the topic offers Reliable, otherwise Best Effort, which reaches any publisher. Before the first publisher appears the node subscribes with Best Effort; it rechecks publishers every second, resubscribes when the result changes and logs the choice. Topics in `media.best_effort_topics` skip this and always use Best Effort: Reliable adds latency (about 10 ms median, 20 ms at p95 for raw 848x480 on the robot) and resend work for the publisher, which small compressed frames rarely need. Best Effort loses a whole raw frame when one of its UDP fragments is dropped, so raw images from a Reliable camera driver need Reliable to keep the driver's frame rate.
 
 QoS defines delivery behavior between publishers and subscribers; use compatible settings when connecting other nodes. For raw image throughput, the node uses a UDP-only Fast DDS profile that needs one sysctl install step; see [Advanced: Fast DDS image transport](#advanced-fast-dds-image-transport).
 
@@ -211,12 +220,12 @@ ros2 topic info /xr_media/camera --verbose
 ros2 topic echo /xr_media/status --once
 ```
 
-`status` uses `std_msgs/msg/String` with JSON in `data`: SDK media statistics, XR received/dispatched/replaced counts, `xr_frame_rate` (headset XR frame rate in Hz, which is also the XR sample rate; `null` until reported), `conversion_errors` (image conversion failures) and `xr_samples` (XR samples received by the bridge). Counts do not confirm browser display or playback.
+`status` uses `std_msgs/msg/String` with JSON in `data`: SDK media statistics, XR received/dispatched/replaced counts, `xr_frame_rate` (headset XR frame rate in Hz, which is also the XR sample rate; `null` until reported), `conversion_errors` (video frames not shown because they could not be converted or decoded, or their stream was rejected) and `xr_samples` (XR samples received by the bridge). Counts do not confirm browser display or playback.
 
 | Symptom | Check |
 |---|---|
 | No return video | The default is loopback; start the browser uplink and check its input topic |
-| Image conversion errors | Use `bgr8`, `rgb8` or `mono8`; check `step` and data length |
+| Image conversion errors | Use `bgr8`, `rgb8` or `mono8`; check `step` and data length. Compressed topics must carry JPEG or PNG |
 | RViz receives no image | Select Best Effort and Volatile; image queue depth is 2 |
 | Incorrect audio | Use 16 kHz mono little-endian int16 PCM; 20 ms is 320 samples / 640 bytes |
 | No hand messages | Enter XR and check complete tracking; missing joints suppress publication |
@@ -262,22 +271,44 @@ Adjust both source paths to their actual locations. Do not also install the SDK 
 
 ## Advanced: Fast DDS image transport
 
-Fast DDS's default shared-memory segment is too small for raw camera frames: on the same host it drops most of them (13–16 fps of 30 measured at 640x480 and 1280x720). `xr_media_node` therefore loads the UDP-only profile `config/fastdds_udp.xml` at startup, which works without changing the camera driver. UDP also needs larger kernel receive buffers; install the shipped sysctl file once:
+`xr_media_node` loads the shipped profile `config/fastdds_udp.xml` at startup: UDP only, on loopback (`127.0.0.1`), with one 31104000-byte receive buffer shared by all image topics (one raw 1920x1080 frame for each of 5 streams). Camera drivers need no change.
+
+Fast DDS's default shared-memory segment is 512 KB, smaller than one raw frame. Over shared memory, Reliable still delivers every frame by retransmitting, but Best Effort drops most of them ([rmw_fastrtps#973](https://github.com/ros2/rmw_fastrtps/issues/973)). Over UDP, Best Effort drops a whole frame when one of its fragments overflows the receive buffer, so the buffer must hold the burst. Measured on the robot with three raw 848x480 streams at 30 fps:
+
+| Transport of `xr_media_node` | Reliable | Best Effort |
+|---|---|---|
+| Shared memory (Fast DDS defaults, or `ROS_LOCALHOST_ONLY=1`) | 30 fps | 6–12 fps |
+| Shipped profile, kernel cap 212992 bytes (no sysctl file) | 30 fps | 9–12 fps |
+| Shipped profile + sysctl file | 30 fps | 30 fps |
+
+Video inputs use Reliable when their publishers offer it (see QoS above), so the buffer matters when a raw image input ends up Best Effort: its publisher is Best Effort, or it is listed in `media.best_effort_topics`. Compressed frames are small and need neither. Install the shipped sysctl file once anyway; it only raises the cap (`rmem_max`), and other processes keep their default buffers:
 
 ```bash
 sudo cp $(ros2 pkg prefix xr_media_ros)/share/xr_media_ros/config/60-xr-media-udp.conf /etc/sysctl.d/
 sudo sysctl --system
 ```
 
-| Setup | 640x480 / 1280x720 |
+### Reaching the node
+
+The profile keeps the node off the network whatever `ROS_LOCALHOST_ONLY` says: other ROS hosts cannot stall its publishers (a second network once stalled its `/tf` publishing for 1–2.5 s at a time), and ROS topics from another machine do not reach it. With the shipped profile, the node also removes `ROS_LOCALHOST_ONLY` from its own environment before creating its DDS participant. With `1`, Humble's rmw_fastrtps adds a 512 KB shared-memory transport on top of any profile, which brings back the Best Effort drops of the first row. Other processes keep their setting.
+
+Processes on the same machine reach the node only through loopback:
+
+| Setting of the other process | Reaches the node |
 |---|---|
-| Fast DDS defaults | 13 / 16 fps |
-| Node UDP only, default buffers | 10 / 10 fps |
-| Node UDP only + sysctl file | 30 / 30 fps |
+| `ROS_LOCALHOST_ONLY=1` | Yes |
+| `ROS_LOCALHOST_ONLY=0`, Fast DDS defaults | No: it announces only network addresses |
+| `ROS_LOCALHOST_ONLY=0` with a profile that announces `127.0.0.1` besides `0.0.0.0` | Yes, and it still reaches the rest of the network; `lookie_bringup` ships one for `lookie_teleop` |
 
-The profile only applies to `xr_media_node`; other nodes keep their transports and buffer sizes. All image topics of the node share one fixed receive buffer: one raw 1920x1080 frame for each of 5 streams (31104000 bytes; one frame per stream measured enough for raw 720p and 1080p at 30 fps). The sysctl file only raises the cap (`rmem_max`), not other processes' default buffers. The profile also limits the node to loopback (`127.0.0.1`), whatever `ROS_LOCALHOST_ONLY` says: other ROS hosts on the network cannot block its publishers, and ROS topics from another machine do not reach it. Nodes and tools on the same machine that use its topics (teleop, `ros2 topic`, RViz) must run with `ROS_LOCALHOST_ONLY=1`; with `0` they announce only network addresses and see no data. The RViz and visualizer launch files set it themselves. Loopback has an MTU of 65536, so the kernel IP fragment limits need no change. Browsers still connect to the HTTPS server over any interface; see `server.host`.
+The RViz and visualizer launch files set `ROS_LOCALHOST_ONLY=1` themselves. Loopback has an MTU of 65536, so the kernel IP fragment limits need no change. Browsers still connect to the HTTPS server over any interface; see `server.host`.
 
-The node sets `FASTRTPS_DEFAULT_PROFILES_FILE` to the shipped profile before creating its DDS participant, so both `ros2 launch` and `ros2 run` work; an exported `FASTRTPS_DEFAULT_PROFILES_FILE` is kept instead. Run the node as its own process, not in a component container, where another node may already have created the participant. The profile only applies to Fast DDS (the Humble default RMW).
+### Own profile
+
+An exported `FASTRTPS_DEFAULT_PROFILES_FILE` is kept instead of the shipped profile, and the node then leaves `ROS_LOCALHOST_ONLY` unchanged. To reach the node from other machines, copy the shipped profile, add the network interface address to `interfaceWhiteList`, keep `receiveBufferSize`, and run the node with `ROS_LOCALHOST_ONLY=0` (`1` adds the small shared-memory transport again). Remote subscribers then get images over the network, with the stall risk described above.
+
+Upstream fixed this for Rolling with a larger shared-memory segment ([rmw_fastrtps#979](https://github.com/ros2/rmw_fastrtps/pull/979), 4 MB). That does not help from the node alone: a publisher writes into its own segment, so the camera driver would need the larger segment too. Measured locally with a 1280x720 publisher on the default 512 KB segment, a node-side 8 MB segment still got 10–13 fps with Best Effort, while the shipped UDP profile got 30 fps.
+
+The node sets the profile before creating its DDS participant, so both `ros2 launch` and `ros2 run` work. Run the node as its own process, not in a component container, where another node may already have created the participant. The profile only applies to Fast DDS (the Humble default RMW); with another RMW the node keeps `ROS_LOCALHOST_ONLY`.
 
 ## Joint index reference
 

@@ -76,6 +76,8 @@ xr_media_node:
 | `server.port` | `9443` | TCP 端口，1–65535 |
 | `server.max_clients` | `1` | 正整数；内置 YAML 显式配置为 **2** |
 | `server.cert_path` / `server.key_path` | 空字符串 | 为空时使用用户 TLS 目录中的 `cert.pem`／`key.pem`（`xr_media --init-certs` 生成）；自定义时成对指定。任一文件缺失时节点退出 |
+| `media.best_effort_topics` | 空 | 始终用 Best Effort、不按发布端匹配的 `video_input` 绝对话题，如 `[/camera/image_raw/compressed]` |
+| `media.video_timeout` | `2.0` | ROS 视频输入连续多少秒无帧后显示为断流（即 SDK 的 `video_stall_timeout`）；`0` 关闭该检查 |
 
 配置在启动时读取，服务监听所有网卡，视频编码为 H.264。
 
@@ -83,8 +85,15 @@ xr_media_node:
 
 | 媒体 | ROS 消息 | 格式 | QoS |
 |---|---|---|---|
-| 视频 | `sensor_msgs/Image` | `bgr8`、`rgb8`、`mono8` | Keep Last，深度 2，Best Effort，Volatile |
+| 视频 | `sensor_msgs/Image` | `bgr8`、`rgb8`、`mono8` | Keep Last，深度 2，按发布端匹配 Reliable 或 Best Effort，Volatile |
+| 压缩视频 | `sensor_msgs/CompressedImage` | JPEG 或 PNG，由 xr_media SDK 解码 | Keep Last，深度 2，按发布端匹配 Reliable 或 Best Effort，Volatile |
 | 音频 | `audio_common_msgs/AudioData` | 16 kHz、单声道、小端有符号 16 位 PCM，无 WAV 文件头 | Keep Last，深度 10，Reliable，Volatile |
+
+`video_input` 话题名最后一段为 `compressed` 或以 `_compress` 结尾时（如 `.../image_rect_raw/compressed`、`.../image_rect_raw/vaapi_compress`），按 `sensor_msgs/CompressedImage` 订阅，其余按 `sensor_msgs/Image` 订阅。压缩话题不需要经 DDS 传原始帧，相机已发布压缩话题时优先使用。
+
+断流检测和输入检查由 xr_media SDK 完成。视频输入连续 `media.video_timeout` 秒无帧时，卡片显示 "STREAM INTERRUPTED" 并输出警告，收到下一帧即恢复。`Image` 须为支持的编码，`CompressedImage` 须为 JPEG 或 PNG 数据（`compressedDepth`、RVL 等深度编码不支持）。不支持的流只报一次错误、卡片显示错误状态，之后忽略，直到该话题停发 `media.video_timeout` 秒后再恢复，届时重新检查下一帧。需要提供 `push_compressed_frame()` 的 xr_media SDK，旧版本下节点会报错退出。
+
+视频输入按 `ros2 topic echo` 的规则选择可靠性：话题的所有发布者都提供 Reliable 时用 Reliable，否则用能连上任意发布者的 Best Effort。尚无发布者时先以 Best Effort 订阅；之后每秒检查一次发布者，结果变化时重新订阅并输出日志。`media.best_effort_topics` 中的话题跳过匹配、始终用 Best Effort：Reliable 会增加延迟（实机 848x480 原始图像中位数约多 10 ms，p95 约多 20 ms），并让发布端承担重传，而小的压缩帧通常用不到重传。Best Effort 下原始帧只要丢一个 UDP 分片就整帧丢失，所以 Reliable 相机驱动的原始图像需要 Reliable 才能保持驱动帧率。
 
 QoS 是发布和订阅之间的传输约定；连接其他节点时需使用兼容设置。原始图像传输时节点使用仅 UDP 的 Fast DDS 配置，需要安装一次 sysctl 文件，见[进阶：Fast DDS 图像传输](#进阶fast-dds-图像传输)。
 
@@ -211,12 +220,12 @@ ros2 topic info /xr_media/camera --verbose
 ros2 topic echo /xr_media/status --once
 ```
 
-`status` 使用 `std_msgs/msg/String`，`data` 是 JSON；包含 SDK 媒体统计、XR 收到／派发／替换计数、`xr_frame_rate`（头显 XR 帧率，单位 Hz，也就是 XR 样本频率；未报告前为 `null`），以及 `conversion_errors`（图像转换错误）和 `xr_samples`（桥接收到的 XR 样本数）。统计不代表浏览器已经显示或播放。
+`status` 使用 `std_msgs/msg/String`，`data` 是 JSON；包含 SDK 媒体统计、XR 收到／派发／替换计数、`xr_frame_rate`（头显 XR 帧率，单位 Hz，也就是 XR 样本频率；未报告前为 `null`），以及 `conversion_errors`（因无法转换、解码或所在流已被拒绝而未显示的视频帧数）和 `xr_samples`（桥接收到的 XR 样本数）。统计不代表浏览器已经显示或播放。
 
 | 现象 | 检查 |
 |---|---|
 | 回传卡片没有画面 | 默认是回环，先启动浏览器上行；确认输入话题有数据 |
-| 图像转换报错 | 仅支持 `bgr8`、`rgb8`、`mono8`；检查 `step` 和数据长度 |
+| 图像转换报错 | 仅支持 `bgr8`、`rgb8`、`mono8`；检查 `step` 和数据长度。压缩话题须为 JPEG 或 PNG |
 | RViz 收不到图像 | 订阅 QoS 设为 Best Effort、Volatile；图像深度为 2 |
 | 音频异常 | 使用 16 kHz 单声道小端 int16 PCM；每 20 ms 对应 320 样本／640 字节 |
 | 手部话题暂时无数据 | 进入 XR 并确认该手完整跟踪；缺失关节时不发布 |
@@ -262,22 +271,44 @@ source install/setup.bash
 
 ## 进阶：Fast DDS 图像传输
 
-Fast DDS 默认的共享内存段装不下原始相机帧，同机传输时会丢掉大部分帧（640x480 和 1280x720 实测 30 fps 中只收到 13～16 fps）。因此 `xr_media_node` 启动时会加载仅 UDP 的配置 `config/fastdds_udp.xml`，不需要改相机驱动。UDP 还需要更大的内核接收缓冲，安装一次随包附带的 sysctl 文件：
+`xr_media_node` 启动时加载随包配置 `config/fastdds_udp.xml`：仅 UDP、只走 loopback（`127.0.0.1`），所有图像话题共用一个 31104000 字节的接收缓冲（按 5 路、每路一帧 1920x1080 原始图像计）。不需要改相机驱动。
+
+Fast DDS 默认的共享内存段为 512 KB，装不下一帧原始图像。走共享内存时，Reliable 靠重传仍能收到每一帧，Best Effort 则会丢掉大部分帧（[rmw_fastrtps#973](https://github.com/ros2/rmw_fastrtps/issues/973)）。走 UDP 时，大帧只要有一个分片因接收缓冲满而被丢弃，Best Effort 下整帧就丢失，所以缓冲要装得下一次突发。实机三路 30 fps、848x480 原始图像实测：
+
+| `xr_media_node` 的传输方式 | Reliable | Best Effort |
+|---|---|---|
+| 共享内存（Fast DDS 默认，或 `ROS_LOCALHOST_ONLY=1`） | 30 fps | 6～12 fps |
+| 随包配置，内核上限 212992 字节（未装 sysctl 文件） | 30 fps | 9～12 fps |
+| 随包配置 + sysctl 文件 | 30 fps | 30 fps |
+
+发布者提供 Reliable 时视频输入会选用 Reliable（见上文 QoS），因此只有原始图像输入最终用 Best Effort 时缓冲才起作用：发布者是 Best Effort，或话题列在 `media.best_effort_topics` 中。压缩图像帧很小，两者都不需要。仍建议安装一次随包附带的 sysctl 文件；它只提高上限（`rmem_max`），其他进程的默认缓冲不变：
 
 ```bash
 sudo cp $(ros2 pkg prefix xr_media_ros)/share/xr_media_ros/config/60-xr-media-udp.conf /etc/sysctl.d/
 sudo sysctl --system
 ```
 
-| 配置 | 640x480 / 1280x720 |
+### 连接节点
+
+无论 `ROS_LOCALHOST_ONLY` 为何值，该配置都让节点不上网络：网络上其他 ROS 主机不会阻塞它的发布（曾出现第二块网卡让它的 `/tf` 发布每次卡住 1～2.5 s），另一台机器的 ROS 话题也收不到。使用随包配置时，节点在创建 DDS participant 前还会从自身环境中去掉 `ROS_LOCALHOST_ONLY`。该值为 `1` 时，Humble 的 rmw_fastrtps 会在任何配置之外再加一个 512 KB 的共享内存传输，又会出现表中第一行的 Best Effort 丢帧。其他进程的设置不受影响。
+
+同机进程只能经 loopback 连到节点：
+
+| 其他进程的设置 | 能否连到节点 |
 |---|---|
-| Fast DDS 默认 | 13 / 16 fps |
-| 节点仅 UDP，默认缓冲 | 10 / 10 fps |
-| 节点仅 UDP + sysctl 文件 | 30 / 30 fps |
+| `ROS_LOCALHOST_ONLY=1` | 能 |
+| `ROS_LOCALHOST_ONLY=0`，Fast DDS 默认 | 不能：它只公布网卡地址 |
+| `ROS_LOCALHOST_ONLY=0`，并用在 `0.0.0.0` 之外另公布 `127.0.0.1` 的配置 | 能，且仍可连接网络上的其他节点；`lookie_bringup` 为 `lookie_teleop` 附带了这样一份 |
 
-该配置只作用于 `xr_media_node`，其他节点的传输方式和缓冲大小不变。节点所有图像话题共用一个固定大小的接收缓冲：按 5 路、每路一帧 1920x1080 原始图像计（31104000 字节；实测每路一帧即可让 720p、1080p 原始图像达到 30 fps）。sysctl 文件只提高上限（`rmem_max`），不改其他进程的默认缓冲。该配置还把节点固定在 loopback（`127.0.0.1`），不看 `ROS_LOCALHOST_ONLY`：网络上其他 ROS 主机不会阻塞它的发布，另一台机器的 ROS 话题也收不到。同机使用它话题的节点和工具（遥操作、`ros2 topic`、RViz）须以 `ROS_LOCALHOST_ONLY=1` 运行；为 `0` 时它们只公布网卡地址，收不到数据。RViz 和可视化的 launch 文件会自行设置。loopback 的 MTU 为 65536，无需修改内核 IP 分片限制。浏览器仍可经任意网卡连接 HTTPS 服务，见 `server.host`。
+RViz 和可视化的 launch 文件会自行设置 `ROS_LOCALHOST_ONLY=1`。loopback 的 MTU 为 65536，无需修改内核 IP 分片限制。浏览器仍可经任意网卡连接 HTTPS 服务，见 `server.host`。
 
-节点在创建 DDS participant 之前把 `FASTRTPS_DEFAULT_PROFILES_FILE` 设为随包配置，因此 `ros2 launch` 和 `ros2 run` 都适用；如已导出 `FASTRTPS_DEFAULT_PROFILES_FILE` 则沿用它。节点需作为独立进程运行，不要放进 component container，否则其他节点可能已先创建 participant。该配置只对 Fast DDS（Humble 默认 RMW）生效。
+### 自定义配置
+
+如已导出 `FASTRTPS_DEFAULT_PROFILES_FILE`，节点沿用它而不用随包配置，此时也不改 `ROS_LOCALHOST_ONLY`。要让其他机器连到节点：复制随包配置，在 `interfaceWhiteList` 中加入网卡地址，保留 `receiveBufferSize`，并以 `ROS_LOCALHOST_ONLY=0` 运行节点（为 `1` 时又会加上小的共享内存传输）。这样远端订阅者经网络收图像，存在上文所说的阻塞风险。
+
+上游在 Rolling 上通过加大共享内存段修复了这个问题（[rmw_fastrtps#979](https://github.com/ros2/rmw_fastrtps/pull/979)，4 MB）。只改节点一侧不起作用：发布者把数据写进自己的段，所以相机驱动也得用更大的段。本机实测：1280x720 发布者用默认 512 KB 段时，节点一侧用 8 MB 段的 Best Effort 仍只有 10～13 fps，用随包 UDP 配置则为 30 fps。
+
+节点在创建 DDS participant 之前设置配置，因此 `ros2 launch` 和 `ros2 run` 都适用。节点需作为独立进程运行，不要放进 component container，否则其他节点可能已先创建 participant。该配置只对 Fast DDS（Humble 默认 RMW）生效；用其他 RMW 时节点保留 `ROS_LOCALHOST_ONLY`。
 
 ## 关节索引参考
 

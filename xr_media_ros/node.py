@@ -1,6 +1,7 @@
 """ROS 2 bridge for XR poses, controls, and WebRTC media."""
 
 import json
+import logging
 import os
 import re
 import signal
@@ -14,10 +15,12 @@ import rclpy
 from ament_index_python.packages import PackageNotFoundError, get_package_share_directory
 from geometry_msgs.msg import Pose, PoseArray, TransformStamped
 from rclpy.callback_groups import MutuallyExclusiveCallbackGroup
+from rclpy.exceptions import ParameterUninitializedException
 from rclpy.executors import ExternalShutdownException, MultiThreadedExecutor
 from rclpy.node import Node
+from rclpy.parameter import Parameter
 from rclpy.qos import DurabilityPolicy, HistoryPolicy, QoSProfile, ReliabilityPolicy
-from sensor_msgs.msg import Image, Joy
+from sensor_msgs.msg import CompressedImage, Image, Joy
 from std_msgs.msg import Float32MultiArray, String
 from tf2_ros import TransformBroadcaster
 from xr_media import AudioFrame, HandInput, MediaServerConfig, RigidPose, XrMediaServer
@@ -25,7 +28,7 @@ from xr_media.cli import _CaptureControl, _capture_worker, _open_capture, _video
 from xr_media.paths import tls_dir
 
 from .hand_joints import HAND_JOINT_NAMES
-from .image_adapter import frame_to_image, image_to_frame
+from .image_adapter import frame_to_image, image_to_frame, stamp_ns
 
 try:
     from audio_common_msgs.msg import AudioData
@@ -38,6 +41,37 @@ def _prefix(value: str) -> str:
     if not value:
         return "/xr_media"
     return value if value.startswith("/") else "/" + value
+
+
+class _RosLogHandler(logging.Handler):
+    """Send SDK video logs (stalls, resumes, rejected inputs) to the node's ROS logger."""
+
+    def __init__(self) -> None:
+        super().__init__(logging.INFO)
+        self.ros_logger = None
+
+    def emit(self, record: logging.LogRecord) -> None:
+        if self.ros_logger is None:
+            return
+        message = self.format(record)
+        if record.levelno >= logging.ERROR:
+            self.ros_logger.error(message)
+        elif record.levelno >= logging.WARNING:
+            self.ros_logger.warning(message)
+        else:
+            self.ros_logger.info(message)
+
+
+_SDK_LOG_HANDLER = _RosLogHandler()
+
+
+def _forward_sdk_logs(ros_logger) -> None:
+    sdk_logger = logging.getLogger("xr_media.media.video")
+    _SDK_LOG_HANDLER.ros_logger = ros_logger
+    if _SDK_LOG_HANDLER not in sdk_logger.handlers:
+        sdk_logger.addHandler(_SDK_LOG_HANDLER)
+        sdk_logger.setLevel(logging.INFO)
+        sdk_logger.propagate = False
 
 
 class TlsCertificateError(FileNotFoundError):
@@ -74,6 +108,15 @@ class XrMediaNode(Node):
             raise ValueError("server.max_clients must be a positive integer")
         cert, key = _tls_files(str(self.get_parameter("server.cert_path").value),
                                str(self.get_parameter("server.key_path").value))
+        video_timeout = self.get_parameter("media.video_timeout").value
+        if type(video_timeout) not in (int, float) or video_timeout < 0:
+            raise ValueError("media.video_timeout must be a non-negative number of seconds")
+        if not hasattr(XrMediaServer, "push_compressed_frame"):
+            raise RuntimeError(
+                "installed xr_media SDK is too old: push_compressed_frame() is missing; "
+                "reinstall xr_media from its main branch"
+            )
+        _forward_sdk_logs(self.get_logger())
         self._media_group = MutuallyExclusiveCallbackGroup()
         self._conversion_errors = 0
         self._xr_samples = 0
@@ -127,6 +170,7 @@ class XrMediaNode(Node):
             max_clients=max_clients,
             cert_path=cert,
             key_path=key,
+            video_stall_timeout=float(video_timeout),
         )
         self._server = XrMediaServer(
             config,
@@ -164,10 +208,23 @@ class XrMediaNode(Node):
             "server.max_clients": 1,
             "server.cert_path": "",
             "server.key_path": "",
+            "media.video_timeout": 2.0,
         }
         for name, value in defaults.items():
             if not self.has_parameter(name):
                 self.declare_parameter(name, value)
+        if not self.has_parameter("media.best_effort_topics"):
+            # Declared by type: Humble cannot infer a type from an empty list default.
+            self.declare_parameter("media.best_effort_topics", Parameter.Type.STRING_ARRAY)
+
+    def _best_effort_topics(self) -> set:
+        try:
+            topics = self.get_parameter("media.best_effort_topics").value
+        except ParameterUninitializedException:
+            return set()  # omitted, or ``[]`` in YAML
+        if any(not str(topic).startswith("/") for topic in topics):
+            raise ValueError("media.best_effort_topics entries must be absolute ROS topics")
+        return set(topics)
 
     @staticmethod
     def _stream_id(category: str, topic: str) -> str:
@@ -213,23 +270,27 @@ class XrMediaNode(Node):
 
     def _create_media_endpoints(self):
         subscriptions = []
+        self._video_inputs = {}
+        best_effort_topics = self._best_effort_topics()
         for label, topic in self._topics("video_input"):
             stream_id = self._stream_id("video_input", topic)
             if not topic.startswith("/"):
                 self._create_source(stream_id, label, topic)
                 continue
             self._server.register_video_stream(stream_id, label, kind="ros")
-            subscriptions.append(
-                self.create_subscription(
-                    Image,
-                    topic,
-                    lambda msg, sid=stream_id, lab=label: self._push_video(
-                        msg, sid, lab
-                    ),
-                    self._video_qos,
-                    callback_group=self._media_group,
-                )
+            compressed = self._is_compressed_topic(topic)
+            state = SimpleNamespace(
+                topic=topic,
+                message_type=CompressedImage if compressed else Image,
+                callback=lambda msg, sid=stream_id, lab=label, c=compressed: self._push_video(
+                    msg, sid, lab, c
+                ),
+                reliable=False,
+                forced_best_effort=topic in best_effort_topics,
+                subscription=None,
             )
+            self._video_inputs[stream_id] = state
+            self._match_video_reliability(state)
 
         self._video_publishers = {}
         for label, topic in self._topics("video_output", output=True):
@@ -240,6 +301,11 @@ class XrMediaNode(Node):
             self._server.register_browser_input(stream_id, "video", label)
         if self._video_publishers:
             self._server.add_video_listener(self._publish_video)
+        if self._video_inputs:
+            # Publishers may start, stop or change after this node; recheck their QoS.
+            self._video_qos_timer = self.create_timer(
+                1.0, self._match_video_qos, callback_group=self._media_group
+            )
 
         audio_input = self._topics("audio_input")
         audio_output = self._topics("audio_output", output=True)
@@ -304,12 +370,76 @@ class XrMediaNode(Node):
             capture.release()
         self._source_captures.clear()
 
-    def _push_video(self, message, stream_id: str, label: str) -> None:
-        try:
-            self._server.push_video_frame(image_to_frame(message), stream_id, label)
-        except (TypeError, ValueError) as exc:
+    def _publishers_reliable(self, topic: str) -> Optional[bool]:
+        """Whether every publisher of ``topic`` offers Reliable, as ``ros2 topic echo`` decides.
+
+        Returns ``None`` when the topic has no publisher yet.
+        """
+        publishers = self.get_publishers_info_by_topic(topic)
+        if not publishers:
+            return None
+        return all(
+            info.qos_profile.reliability == ReliabilityPolicy.RELIABLE for info in publishers
+        )
+
+    def _match_video_reliability(self, state) -> None:
+        """(Re)subscribe a ROS video input with Reliable when all its publishers offer it.
+
+        Topics listed in ``media.best_effort_topics`` always use Best Effort.
+
+        Best Effort reaches every publisher but loses whole raw frames when one UDP fragment
+        is dropped; Reliable resends fragments and keeps the publisher's frame rate.
+        """
+        reliable = False if state.forced_best_effort else self._publishers_reliable(state.topic)
+        if state.subscription is not None and reliable in (None, state.reliable):
+            # Without publishers keep the current subscription, so a restarting driver
+            # does not cause a resubscription cycle.
+            return
+        reliable = bool(reliable)
+        if state.subscription is not None:
+            self.destroy_subscription(state.subscription)
+        self.get_logger().info(
+            "subscribing %s with %s"
+            % (state.topic, "Best Effort (media.best_effort_topics)" if state.forced_best_effort
+               else "Reliable to match its publishers" if reliable
+               else "Best Effort to match its publishers")
+        )
+        qos = QoSProfile(
+            history=HistoryPolicy.KEEP_LAST,
+            depth=self._video_qos.depth,
+            reliability=ReliabilityPolicy.RELIABLE if reliable else ReliabilityPolicy.BEST_EFFORT,
+            durability=DurabilityPolicy.VOLATILE,
+        )
+        state.subscription = self.create_subscription(
+            state.message_type, state.topic, state.callback, qos,
+            callback_group=self._media_group,
+        )
+        state.reliable = reliable
+
+    def _match_video_qos(self) -> None:
+        for state in self._video_inputs.values():
+            self._match_video_reliability(state)
+
+    @staticmethod
+    def _is_compressed_topic(topic: str) -> bool:
+        """``sensor_msgs/CompressedImage`` for image_transport names such as ``.../compressed``."""
+        name = topic.rstrip("/").rsplit("/", 1)[-1]
+        return name == "compressed" or name.endswith("_compress")
+
+    def _push_video(self, message, stream_id: str, label: str, compressed: bool = False) -> None:
+        # Only pixels and the header stamp go to the SDK; it detects stalls and rejects bad input.
+        if compressed:
+            pushed = self._server.push_compressed_frame(
+                message.data, stream_id, label, stamp_ns(message)
+            )
+        else:
+            try:
+                pushed = self._server.push_video_frame(image_to_frame(message), stream_id, label)
+            except (TypeError, ValueError) as exc:
+                self._server.reject_video_stream(stream_id, str(exc))
+                pushed = False
+        if not pushed:
             self._conversion_errors += 1
-            self.get_logger().warning("dropping image from %s: %s" % (stream_id, exc))
 
     def _publish_video(self, stream_id: str, frame) -> None:
         publisher = self._video_publishers.get(stream_id)
@@ -450,16 +580,28 @@ class XrMediaNode(Node):
         return super().destroy_node()
 
 
+def _apply_fastdds_profile(environ) -> None:
+    """Point Fast DDS at the shipped UDP-only profile unless a profile is already exported.
+
+    With ``ROS_LOCALHOST_ONLY=1``, rmw_fastrtps adds a shared-memory transport on top of the
+    profile, so raw frames bypass the profile's UDP receive buffer. The shipped profile is
+    loopback-only already, so the variable is dropped for this process only.
+    """
+    if "FASTRTPS_DEFAULT_PROFILES_FILE" in environ:
+        return
+    try:
+        share = get_package_share_directory("xr_media_ros")
+    except PackageNotFoundError:
+        return
+    environ["FASTRTPS_DEFAULT_PROFILES_FILE"] = os.path.join(share, "config", "fastdds_udp.xml")
+    # Other RMWs ignore the profile and still need ROS_LOCALHOST_ONLY to stay on loopback.
+    if environ.get("RMW_IMPLEMENTATION", "rmw_fastrtps_cpp") == "rmw_fastrtps_cpp":
+        environ.pop("ROS_LOCALHOST_ONLY", None)
+
+
 def main(args: Optional[list] = None) -> None:
     """Run ``xr_media_node`` on a multi-threaded executor; exits with status 1 on a TLS certificate error."""
-    # Fast DDS reads the profile when the node's participant is created; an export wins.
-    try:
-        os.environ.setdefault(
-            "FASTRTPS_DEFAULT_PROFILES_FILE",
-            os.path.join(get_package_share_directory("xr_media_ros"), "config", "fastdds_udp.xml"),
-        )
-    except PackageNotFoundError:
-        pass
+    _apply_fastdds_profile(os.environ)
     rclpy.init(args=args)
     node = None
     executor = None

@@ -6,12 +6,13 @@ import rclpy
 from sensor_msgs.msg import Image
 from std_msgs.msg import Float32MultiArray
 
+from rclpy.qos import ReliabilityPolicy
 from xr_media import RigidPose
 
-from xr_media_ros.node import TlsCertificateError, XrMediaNode
+from xr_media_ros.node import TlsCertificateError, XrMediaNode, _apply_fastdds_profile
 
 
-def test_video_subscription_uses_shared_depth_two_qos():
+def test_video_subscription_without_publishers_uses_best_effort_depth_two():
     rclpy.init(args=["--ros-args", "-p", "media.video_input.camera:=/camera"])
     node = None
     try:
@@ -23,7 +24,7 @@ def test_video_subscription_uses_shared_depth_two_qos():
             assert len(images) == 1
             qos = images[0].args[3]
             assert qos.depth == 2
-            assert qos is node._video_qos
+            assert qos.reliability == ReliabilityPolicy.BEST_EFFORT
             assert images[0].kwargs["callback_group"] is node._media_group
             assert node._hand_qos.depth == 10
     finally:
@@ -40,6 +41,36 @@ def test_server_start_failure_stops_server():
             with pytest.raises(RuntimeError, match="start failed"):
                 XrMediaNode()
             server.return_value.stop_background.assert_called_once()
+    finally:
+        rclpy.try_shutdown()
+
+
+@pytest.mark.parametrize("topics,forced", [("[]", False), ('["/camera"]', True)])
+def test_yaml_best_effort_topics(tmp_path, topics, forced):
+    config = tmp_path / "qos.yaml"
+    config.write_text(
+        "xr_media_node:\n  ros__parameters:\n    media:\n"
+        f"      best_effort_topics: {topics}\n"
+        "      video_input:\n        camera: /camera\n", encoding="utf-8")
+    rclpy.init(args=["--ros-args", "--params-file", str(config)])
+    node = None
+    try:
+        with patch("xr_media_ros.node.XrMediaServer"):
+            node = XrMediaNode()
+            [state] = node._video_inputs.values()
+            assert state.forced_best_effort is forced
+    finally:
+        if node is not None:
+            node.destroy_node()
+        rclpy.try_shutdown()
+
+
+def test_relative_best_effort_topic_is_rejected():
+    rclpy.init(args=["--ros-args", "-p", "media.best_effort_topics:=[camera]"])
+    try:
+        with patch("xr_media_ros.node.XrMediaServer"):
+            with pytest.raises(ValueError, match="best_effort_topics"):
+                XrMediaNode()
     finally:
         rclpy.try_shutdown()
 
@@ -154,3 +185,16 @@ def test_tf_is_published_only_when_enabled(args, broadcasts):
         if node is not None:
             node.destroy_node()
         rclpy.try_shutdown()
+
+
+@pytest.mark.parametrize("environ,profile,localhost_only", [
+    ({"ROS_LOCALHOST_ONLY": "1"}, "/share/config/fastdds_udp.xml", None),
+    ({"ROS_LOCALHOST_ONLY": "1", "FASTRTPS_DEFAULT_PROFILES_FILE": "/mine.xml"}, "/mine.xml", "1"),
+    ({"ROS_LOCALHOST_ONLY": "1", "RMW_IMPLEMENTATION": "rmw_cyclonedds_cpp"},
+     "/share/config/fastdds_udp.xml", "1"),
+])
+def test_shipped_profile_drops_localhost_only_for_fastdds(environ, profile, localhost_only):
+    with patch("xr_media_ros.node.get_package_share_directory", return_value="/share"):
+        _apply_fastdds_profile(environ)
+    assert environ["FASTRTPS_DEFAULT_PROFILES_FILE"] == profile
+    assert environ.get("ROS_LOCALHOST_ONLY") == localhost_only
